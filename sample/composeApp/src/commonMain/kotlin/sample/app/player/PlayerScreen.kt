@@ -503,4 +503,6 @@ internal val SAMPLE_VIDEOS = listOf(
     "Big Buck Bunny (clip)" to "https://www.w3schools.com/html/mov_bbb.mp4",
     "Sample Video" to "https://archive.org/download/big-bunny-sample-video/SampleVideo.mp4",
     "Big Buck Bunny (full)" to "https://media.w3.org/2010/05/bunny/movie.mp4",
+    "HLS — Mux test (VOD)" to "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+    "HLS — Apple bipbop (VOD)" to "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8",
 )

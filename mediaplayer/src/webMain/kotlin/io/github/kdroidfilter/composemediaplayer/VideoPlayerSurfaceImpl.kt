@@ -13,7 +13,16 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.layout.ContentScale
+import io.github.kdroidfilter.composemediaplayer.jsinterop.HLS_JS_CDN_URL
+import io.github.kdroidfilter.composemediaplayer.jsinterop.HLS_MIME_TYPE
+import io.github.kdroidfilter.composemediaplayer.jsinterop.HlsHandle
 import io.github.kdroidfilter.composemediaplayer.jsinterop.MediaError
+import io.github.kdroidfilter.composemediaplayer.jsinterop.attachHlsJs
+import io.github.kdroidfilter.composemediaplayer.jsinterop.ensureHlsJsLoaded
+import io.github.kdroidfilter.composemediaplayer.jsinterop.isHlsJsLoaded
+import io.github.kdroidfilter.composemediaplayer.jsinterop.isHlsJsSupported
+import io.github.kdroidfilter.composemediaplayer.jsinterop.isHlsSource
+import io.github.kdroidfilter.composemediaplayer.jsinterop.supportsNativeHls
 import io.github.kdroidfilter.composemediaplayer.subtitle.ComposeSubtitleLayer
 import io.github.kdroidfilter.composemediaplayer.util.FullScreenLayout
 import io.github.kdroidfilter.composemediaplayer.util.TaggedLogger
@@ -88,6 +97,18 @@ internal fun HTMLVideoElement.addEventListeners(
                 scope.launch { playerState._isLoading = isLoading }
             }
         }
+    }
+}
+
+internal fun mapHlsError(
+    type: String,
+    details: String,
+): VideoPlayerError {
+    val suffix = if (details.isNotEmpty()) " ($details)" else ""
+    return when (type) {
+        "networkError" -> VideoPlayerError.NetworkError("HLS network error$suffix")
+        "mediaError", "muxError" -> VideoPlayerError.CodecError("HLS media error$suffix")
+        else -> VideoPlayerError.UnknownError("HLS error: $type$suffix")
     }
 }
 
@@ -434,8 +455,12 @@ internal fun setupVideoElement(
             corsErrorDetected = true
 
             val error = video.error
+            val sourceIsHls =
+                playerState is DefaultVideoPlayerState && isHlsSource(playerState.sourceUri ?: "")
             if (error != null) {
-                if (useCors) {
+                if (useCors && !sourceIsHls) {
+                    // CORS retry doesn't apply to HLS — hls.js does its own segment fetching,
+                    // and re-creating the video element would invalidate the active HLS handle.
                     playerState.clearError()
                     onCorsError()
                 } else {
@@ -470,19 +495,26 @@ internal fun HTMLVideoElement.setupMetadataListener(
     playerState: VideoPlayerState,
     onVideoRatioChange: (Float) -> Unit,
 ) {
-    addEventListener("loadedmetadata") {
+    var ratioReported = false
+
+    val syncDimensions: () -> Unit = {
         val width = videoWidth
         val height = videoHeight
-        if (height != 0) {
-            onVideoRatioChange(width.toFloat() / height.toFloat())
+        if (height != 0 && width != 0) {
+            val ratio = width.toFloat() / height.toFloat()
+            if (!ratioReported) {
+                onVideoRatioChange(ratio)
+                ratioReported = true
+            }
 
             with(playerState.metadata) {
                 this.width = width
                 this.height = height
-                duration = (this@setupMetadataListener.duration * 1000).toLong()
+                val rawDuration = this@setupMetadataListener.duration
+                duration = if (rawDuration.isFinite()) (rawDuration * 1000).toLong() else 0L
 
                 val src = this@setupMetadataListener.src
-                if (src.isNotEmpty()) {
+                if (src.isNotEmpty() && title == null) {
                     val lastDotIndex = src.lastIndexOf('.')
                     if (lastDotIndex > 0 && lastDotIndex < src.length - 1) {
                         val extension = src.substring(lastDotIndex + 1).lowercase()
@@ -508,6 +540,15 @@ internal fun HTMLVideoElement.setupMetadataListener(
             }
         }
     }
+
+    // Safari often fires `loadedmetadata` for HLS before `videoWidth`/`videoHeight` are populated.
+    // The dimensions only become valid after the first frame is decoded (`loadeddata`) or when
+    // the intrinsic size changes (`resize`). Without a non-zero ratio, `videoRatioClip` does not
+    // punch a transparent cutout in the Compose canvas and the player renders as a black square
+    // even though playback is happening. Listen on every event that can deliver the dimensions.
+    listOf("loadedmetadata", "loadeddata", "resize", "canplay").forEach { event ->
+        addEventListener(event) { syncDimensions() }
+    }
 }
 
 @Composable
@@ -516,6 +557,7 @@ internal fun VideoPlayerEffects(
     videoElement: HTMLVideoElement?,
     scope: CoroutineScope,
     useCors: Boolean,
+    onCorsRetryNeeded: () -> Unit,
     onLastPositionChange: (Double) -> Unit,
     onWasPlayingChange: (Boolean) -> Unit,
     lastPosition: Double,
@@ -562,18 +604,99 @@ internal fun VideoPlayerEffects(
         }
     }
 
-    // Handle source change effect
+    // Handle source change effect — branches between native playback and hls.js for `.m3u8` URLs.
+    // Uses DisposableEffect so the previous hls.js handle is destroyed before a new attach
+    // and on element disposal.
 
     if (playerState is DefaultVideoPlayerState) {
-        LaunchedEffect(videoElement, playerState.sourceUri) {
-            videoElement?.let { video ->
-                val sourceUri = playerState.sourceUri ?: ""
-                if (sourceUri.isNotEmpty()) {
-                    playerState.clearError()
+        DisposableEffect(videoElement, playerState.sourceUri) {
+            val video = videoElement
+            val sourceUri = playerState.sourceUri ?: ""
+
+            var hlsHandle: HlsHandle? = null
+            var cancelled = false
+
+            if (video != null && sourceUri.isNotEmpty()) {
+                playerState.clearError()
+
+                val sourceIsHls = isHlsSource(sourceUri)
+                val nativeHls = video.supportsNativeHls()
+
+                // Safari renders a black frame (audio-only) when an HLS source is loaded into a
+                // <video crossorigin="anonymous"> whose segments don't return CORS headers. Unlike a
+                // CORS failure on a regular MP4, no `error` event fires — playback "succeeds" but the
+                // frame is hidden as tainted. Force the element to be recreated without crossOrigin
+                // and let the next effect run attach the source on the fresh element.
+                if (sourceIsHls && nativeHls && useCors) {
+                    onCorsRetryNeeded()
+                    return@DisposableEffect onDispose { cancelled = true }
+                }
+
+                val needsHlsJs = sourceIsHls && !nativeHls
+
+                if (needsHlsJs) {
+                    val attach: () -> Unit = attach@{
+                        if (cancelled) return@attach
+                        if (!isHlsJsSupported()) {
+                            playerState.setError(
+                                VideoPlayerError.SourceError("HLS is not supported in this browser"),
+                            )
+                            return@attach
+                        }
+                        playerState.metadata.mimeType = HLS_MIME_TYPE
+                        val handle =
+                            attachHlsJs(
+                                video = video,
+                                url = sourceUri,
+                                onManifestParsed = { /* element fires `loadedmetadata` separately */ },
+                                onFatalError = { type, details ->
+                                    scope.launch {
+                                        if (!cancelled) {
+                                            playerState.setError(mapHlsError(type, details))
+                                        }
+                                    }
+                                },
+                            )
+                        if (handle == null) {
+                            playerState.setError(
+                                VideoPlayerError.SourceError("Failed to initialize HLS playback"),
+                            )
+                            return@attach
+                        }
+                        hlsHandle = handle
+                        if (playerState.isPlaying) video.safePlay() else video.safePause()
+                    }
+
+                    if (isHlsJsLoaded()) {
+                        attach()
+                    } else {
+                        ensureHlsJsLoaded { loaded ->
+                            if (cancelled) return@ensureHlsJsLoaded
+                            if (!loaded) {
+                                playerState.setError(
+                                    VideoPlayerError.NetworkError(
+                                        "Failed to load HLS support library from $HLS_JS_CDN_URL",
+                                    ),
+                                )
+                            } else {
+                                attach()
+                            }
+                        }
+                    }
+                } else {
+                    if (isHlsSource(sourceUri)) {
+                        playerState.metadata.mimeType = HLS_MIME_TYPE
+                    }
                     video.src = sourceUri
                     video.load()
                     if (playerState.isPlaying) video.safePlay() else video.safePause()
                 }
+            }
+
+            onDispose {
+                cancelled = true
+                hlsHandle?.destroy()
+                hlsHandle = null
             }
         }
     }

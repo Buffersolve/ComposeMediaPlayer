@@ -365,11 +365,16 @@ open class DefaultVideoPlayerState : VideoPlayerState {
         val now = TimeSource.Monotonic.markNow()
         if (forceUpdate || now - lastUpdateTime >= 250.milliseconds) {
             _positionText = if (currentTime.isNaN()) "00:00" else formatTime(currentTime)
-            _durationText = if (duration.isNaN()) "00:00" else formatTime(duration)
+            _durationText =
+                when {
+                    duration.isNaN() -> "00:00"
+                    !duration.isFinite() -> "LIVE"
+                    else -> formatTime(duration)
+                }
 
             _currentTime = currentTime.toDouble()
 
-            if (!userDragging && duration > 0f && !duration.isNaN() && !_isLoading) {
+            if (!userDragging && duration > 0f && duration.isFinite() && !_isLoading) {
                 sliderPos = (currentTime / duration) * PERCENTAGE_MULTIPLIER
             }
             _currentDuration = duration

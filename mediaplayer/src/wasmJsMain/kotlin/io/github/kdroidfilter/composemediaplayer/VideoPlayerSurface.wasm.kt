@@ -33,6 +33,7 @@ actual fun VideoPlayerSurface(
             videoElement = videoElement,
             scope = scope,
             useCors = useCors,
+            onCorsRetryNeeded = { useCors = false },
             onLastPositionChange = { lastPosition = it },
             onWasPlayingChange = { wasPlaying = it },
             lastPosition = lastPosition,
