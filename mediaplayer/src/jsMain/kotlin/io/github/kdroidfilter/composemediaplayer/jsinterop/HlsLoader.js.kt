@@ -31,7 +31,7 @@ internal actual fun isHlsJsSupported(): Boolean {
 
 private var pendingLoadCallbacks: MutableList<(Boolean) -> Unit>? = null
 
-internal actual fun ensureHlsJsLoaded(onReady: (Boolean) -> Unit) {
+internal actual fun ensureHlsJsLoaded(onReady: (loaded: Boolean) -> Unit) {
     if (isHlsJsLoaded()) {
         onReady(true)
         return
@@ -67,7 +67,7 @@ internal actual fun attachHlsJs(
     video: HTMLMediaElement,
     url: String,
     onManifestParsed: () -> Unit,
-    onFatalError: (String, String) -> Unit,
+    onFatalError: (errorType: String, details: String) -> Unit,
 ): HlsHandle? {
     val ctor = globalHls() ?: return null
     return try {

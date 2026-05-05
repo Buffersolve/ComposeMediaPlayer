@@ -33,6 +33,7 @@ import kotlinx.coroutines.launch
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.HTMLVideoElement
 import org.w3c.dom.events.Event
+import kotlin.js.ExperimentalWasmJsInterop
 import kotlin.math.abs
 
 internal val webVideoLogger = TaggedLogger("WebVideoPlayerSurface")
@@ -46,9 +47,11 @@ internal val EXTENSION_TO_MIME_TYPE =
         "mov" to "video/quicktime",
         "avi" to "video/x-msvideo",
         "mkv" to "video/x-matroska",
+        "m3u8" to "application/x-mpegURL",
     )
 
 // Helper functions for common operations
+@OptIn(ExperimentalWasmJsInterop::class)
 internal fun HTMLVideoElement.safePlay() {
     try {
         play()
@@ -495,17 +498,17 @@ internal fun HTMLVideoElement.setupMetadataListener(
     playerState: VideoPlayerState,
     onVideoRatioChange: (Float) -> Unit,
 ) {
-    var ratioReported = false
+    // Tracks the last src for which filename/title were extracted, so we re-extract on source
+    // change but skip the work when the same src fires multiple dimension-bearing events.
+    // The aspect ratio is reported on every event because adaptive HLS renditions can switch
+    // intrinsic dimensions mid-stream; Compose state dedupes equal values.
+    var titleExtractedFor: String? = null
 
     val syncDimensions: () -> Unit = {
         val width = videoWidth
         val height = videoHeight
         if (height != 0 && width != 0) {
-            val ratio = width.toFloat() / height.toFloat()
-            if (!ratioReported) {
-                onVideoRatioChange(ratio)
-                ratioReported = true
-            }
+            onVideoRatioChange(width.toFloat() / height.toFloat())
 
             with(playerState.metadata) {
                 this.width = width
@@ -514,11 +517,14 @@ internal fun HTMLVideoElement.setupMetadataListener(
                 duration = if (rawDuration.isFinite()) (rawDuration * 1000).toLong() else 0L
 
                 val src = this@setupMetadataListener.src
-                if (src.isNotEmpty() && title == null) {
+                if (src.isNotEmpty() && titleExtractedFor != src) {
+                    titleExtractedFor = src
                     val lastDotIndex = src.lastIndexOf('.')
                     if (lastDotIndex > 0 && lastDotIndex < src.length - 1) {
                         val extension = src.substring(lastDotIndex + 1).lowercase()
-                        mimeType = EXTENSION_TO_MIME_TYPE[extension]
+                        // Only override mimeType when the extension is recognized; otherwise keep
+                        // whatever the source-attach effect already set (e.g. HLS_MIME_TYPE).
+                        EXTENSION_TO_MIME_TYPE[extension]?.let { mimeType = it }
                     }
 
                     try {

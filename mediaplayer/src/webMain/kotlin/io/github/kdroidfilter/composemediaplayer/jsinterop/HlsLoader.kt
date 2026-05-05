@@ -15,6 +15,10 @@ internal expect class HlsHandle {
 /**
  * URL hls.js is fetched from when not already present on `globalThis.Hls`.
  * Pinned to a minor version to keep playback behavior stable.
+ *
+ * Hosting your own copy: include hls.js via a `<script>` tag in your `index.html` (or set
+ * `globalThis.Hls = ...` before opening any `.m3u8` source). [isHlsJsLoaded] then returns
+ * `true` and the runtime CDN fetch is skipped — useful for offline/CSP/air-gapped deployments.
  */
 internal const val HLS_JS_CDN_URL = "https://cdn.jsdelivr.net/npm/hls.js@1.5/dist/hls.min.js"
 

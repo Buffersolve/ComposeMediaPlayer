@@ -1,4 +1,7 @@
 @file:OptIn(ExperimentalWasmJsInterop::class)
+// The `js("...")` intrinsic references function parameters by name from the JS string body.
+// Static analysis cannot see into the string and flags the params as unused — they are not.
+@file:Suppress("UNUSED_PARAMETER")
 
 package io.github.kdroidfilter.composemediaplayer.jsinterop
 
@@ -15,18 +18,21 @@ private fun globalHlsSupported(): Boolean =
         "(function(){var H=(typeof globalThis !== 'undefined' ? globalThis : window).Hls; return !!(H && H.isSupported && H.isSupported());})()",
     )
 
+// Throws on any failure (hls.js missing, constructor failure, attach failure). The Kotlin caller
+// catches and translates to the public failure contract (returning null from attachHlsJs).
+// Kotlin/Wasm cannot represent a JS-null result in a non-null `JsAny`, so we MUST not return null.
 private fun installHlsNative(
     video: HTMLMediaElement,
     url: String,
     onManifestParsed: () -> Unit,
     onFatalError: (String, String) -> Unit,
-): JsAny? =
+): JsAny =
     js(
         """(function(){
+            var g = (typeof globalThis !== 'undefined' ? globalThis : window);
+            if (!g.Hls) throw new Error('hls.js is not available on globalThis');
+            var hls = new g.Hls({ enableWorker: true });
             try {
-                var g = (typeof globalThis !== 'undefined' ? globalThis : window);
-                if (!g.Hls) return null;
-                var hls = new g.Hls({ enableWorker: true });
                 hls.on('hlsManifestParsed', function(){ onManifestParsed(); });
                 hls.on('hlsError', function(e, data){
                     if (data && data.fatal) {
@@ -37,8 +43,9 @@ private fun installHlsNative(
                 hls.attachMedia(video);
                 return hls;
             } catch (err) {
-                onFatalError('internal', String((err && err.message) || err));
-                return null;
+                // Tear down the partially-initialized instance so workers/buffers don't leak.
+                try { hls.destroy(); } catch (_) {}
+                throw err;
             }
         })()""",
     )
@@ -61,7 +68,7 @@ internal actual fun isHlsJsSupported(): Boolean = globalHlsSupported()
 
 private var pendingLoadCallbacks: MutableList<(Boolean) -> Unit>? = null
 
-internal actual fun ensureHlsJsLoaded(onReady: (Boolean) -> Unit) {
+internal actual fun ensureHlsJsLoaded(onReady: (loaded: Boolean) -> Unit) {
     if (isHlsJsLoaded()) {
         onReady(true)
         return
@@ -97,8 +104,11 @@ internal actual fun attachHlsJs(
     video: HTMLMediaElement,
     url: String,
     onManifestParsed: () -> Unit,
-    onFatalError: (String, String) -> Unit,
-): HlsHandle? {
-    val raw = installHlsNative(video, url, onManifestParsed, onFatalError) ?: return null
-    return HlsHandle(raw)
-}
+    onFatalError: (errorType: String, details: String) -> Unit,
+): HlsHandle? =
+    try {
+        HlsHandle(installHlsNative(video, url, onManifestParsed, onFatalError))
+    } catch (e: Throwable) {
+        onFatalError("internal", e.message ?: "Failed to instantiate hls.js")
+        null
+    }

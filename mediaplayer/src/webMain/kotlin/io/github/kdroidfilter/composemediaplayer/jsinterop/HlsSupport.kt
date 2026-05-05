@@ -19,9 +19,9 @@ internal fun isHlsSource(uri: String): Boolean {
 /**
  * True when the browser's HTMLMediaElement can play HLS natively (Safari/iOS).
  *
- * Implemented by checking that `canPlayType("application/vnd.apple.mpegurl")` returns
+ * Implemented by checking that `canPlayType("application/x-mpegURL")` returns
  * something other than `EMPTY` (i.e. either `MAYBE` or `PROBABLY`).
  */
 internal fun HTMLMediaElement.supportsNativeHls(): Boolean = canPlayType(HLS_MIME_TYPE) != CanPlayTypeResult.EMPTY
 
-internal const val HLS_MIME_TYPE = "application/vnd.apple.mpegurl"
+internal const val HLS_MIME_TYPE = "application/x-mpegURL"
