@@ -50,7 +50,11 @@ fun GalleryScreen(modifier: Modifier = Modifier) {
     val featured = SAMPLE_VIDEOS.first()
 
     LaunchedEffect(Unit) {
-        featuredState.openUri(featured.second)
+        if (featured.options != null) {
+            featuredState.openUri(featured.url, featured.options)
+        } else {
+            featuredState.openUri(featured.url)
+        }
         featuredState.loop = true
     }
 
@@ -70,7 +74,7 @@ fun GalleryScreen(modifier: Modifier = Modifier) {
         ) {
             // Hero card (full width)
             item(span = { GridItemSpan(maxLineSpan) }) {
-                HeroCard(title = featured.first, playerState = featuredState)
+                HeroCard(title = featured.title, playerState = featuredState)
             }
 
             // Section title (full width)
@@ -84,8 +88,8 @@ fun GalleryScreen(modifier: Modifier = Modifier) {
             }
 
             // Video cards
-            items(SAMPLE_VIDEOS.drop(1)) { (title, url) ->
-                VideoCard(title = title, url = url)
+            items(SAMPLE_VIDEOS.drop(1)) { sample ->
+                VideoCard(title = sample.title, url = sample.url)
             }
         }
     }

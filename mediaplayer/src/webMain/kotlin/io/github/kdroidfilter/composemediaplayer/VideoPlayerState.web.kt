@@ -53,6 +53,13 @@ open class DefaultVideoPlayerState : VideoPlayerState {
     private var _sourceUri by mutableStateOf<String?>(null)
     val sourceUri: String? get() = _sourceUri
 
+    // Per-source options (CORS mode, custom headers, DRM). Updated atomically with _sourceUri
+    // when openUri(uri, options, ...) is invoked. The web surface reads this state every time
+    // the source changes to derive the effective <video> crossOrigin and to forward DRM/headers
+    // into hls.js.
+    private var _options by mutableStateOf(MediaSourceOptions.Default)
+    internal val options: MediaSourceOptions get() = _options
+
     // Playback state properties
     private var _isPlaying by mutableStateOf(false)
     override val isPlaying: Boolean get() = _isPlaying
@@ -236,11 +243,20 @@ open class DefaultVideoPlayerState : VideoPlayerState {
         uri: String,
         initializeplayerState: InitialPlayerState,
     ) {
+        openUri(uri, MediaSourceOptions.Default, initializeplayerState)
+    }
+
+    override fun openUri(
+        uri: String,
+        options: MediaSourceOptions,
+        initializeplayerState: InitialPlayerState,
+    ) {
         playerScope.coroutineContext.cancelChildren()
 
         // Store the URI for potential replay after stop
         lastUri = uri
 
+        _options = options
         _sourceUri = uri
         _hasMedia = true
         _isLoading = true // Set initial loading state

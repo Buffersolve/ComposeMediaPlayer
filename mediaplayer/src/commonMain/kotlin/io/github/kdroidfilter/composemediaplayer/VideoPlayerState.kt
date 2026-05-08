@@ -157,6 +157,20 @@ interface VideoPlayerState {
         initializeplayerState: InitialPlayerState = InitialPlayerState.PLAY,
     )
 
+    /**
+     * Opens [uri] with extended [options] (CORS mode, custom HTTP headers, DRM configuration).
+     *
+     * Currently the web target (Kotlin/JS and Kotlin/Wasm) honors all option fields; other
+     * platforms accept the parameter for forward compatibility but ignore it and fall back to
+     * [openUri] without options. Existing call sites do not need to change — pass
+     * [MediaSourceOptions] only when you need CORS credentials, custom headers, or DRM.
+     */
+    fun openUri(
+        uri: String,
+        options: MediaSourceOptions,
+        initializeplayerState: InitialPlayerState = InitialPlayerState.PLAY,
+    ): Unit = openUri(uri, initializeplayerState)
+
     fun openFile(
         file: PlatformFile,
         initializeplayerState: InitialPlayerState = InitialPlayerState.PLAY,

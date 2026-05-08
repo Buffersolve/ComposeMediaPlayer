@@ -19,9 +19,12 @@ import io.github.kdroidfilter.composemediaplayer.jsinterop.HlsHandle
 import io.github.kdroidfilter.composemediaplayer.jsinterop.MediaError
 import io.github.kdroidfilter.composemediaplayer.jsinterop.attachHlsJs
 import io.github.kdroidfilter.composemediaplayer.jsinterop.ensureHlsJsLoaded
+import io.github.kdroidfilter.composemediaplayer.jsinterop.installFairPlayKeySession
 import io.github.kdroidfilter.composemediaplayer.jsinterop.isHlsJsLoaded
 import io.github.kdroidfilter.composemediaplayer.jsinterop.isHlsJsSupported
 import io.github.kdroidfilter.composemediaplayer.jsinterop.isHlsSource
+import io.github.kdroidfilter.composemediaplayer.jsinterop.resolveCorsMode
+import io.github.kdroidfilter.composemediaplayer.jsinterop.selectDrmForRoute
 import io.github.kdroidfilter.composemediaplayer.jsinterop.supportsNativeHls
 import io.github.kdroidfilter.composemediaplayer.subtitle.ComposeSubtitleLayer
 import io.github.kdroidfilter.composemediaplayer.util.FullScreenLayout
@@ -361,7 +364,7 @@ internal fun HTMLVideoElement.applyContentScale(
     }
 }
 
-internal fun createVideoElement(useCors: Boolean = true): HTMLVideoElement =
+internal fun createVideoElement(corsMode: CorsMode = CorsMode.Anonymous): HTMLVideoElement =
     (document.createElement("video") as HTMLVideoElement).apply {
         controls = false
         style.width = "100%"
@@ -370,10 +373,10 @@ internal fun createVideoElement(useCors: Boolean = true): HTMLVideoElement =
         style.setProperty("pointer-events", "none")
         style.display = "block"
 
-        if (useCors) {
-            crossOrigin = "anonymous"
-        } else {
-            removeAttribute("crossorigin")
+        when (corsMode) {
+            CorsMode.Anonymous, CorsMode.Auto -> crossOrigin = "anonymous"
+            CorsMode.UseCredentials -> crossOrigin = "use-credentials"
+            CorsMode.None -> removeAttribute("crossorigin")
         }
 
         setAttribute("playsinline", "")
@@ -386,7 +389,8 @@ internal fun setupVideoElement(
     video: HTMLVideoElement,
     playerState: VideoPlayerState,
     scope: CoroutineScope,
-    useCors: Boolean = true,
+    corsMode: CorsMode = CorsMode.Anonymous,
+    requestedCorsMode: CorsMode = CorsMode.Auto,
     onCorsError: () -> Unit = {},
 ) {
     var corsErrorDetected = false
@@ -460,8 +464,15 @@ internal fun setupVideoElement(
             val error = video.error
             val sourceIsHls =
                 playerState is DefaultVideoPlayerState && isHlsSource(playerState.sourceUri ?: "")
+            // Auto-fall-back to non-CORS only when the user accepted defaults (CorsMode.Auto)
+            // and we're using a CORS-aware mode. Explicit user-chosen modes are respected so the
+            // failure surfaces instead of silently changing semantics.
+            val canRetryWithoutCors =
+                requestedCorsMode == CorsMode.Auto &&
+                    corsMode != CorsMode.None &&
+                    !sourceIsHls
             if (error != null) {
-                if (useCors && !sourceIsHls) {
+                if (canRetryWithoutCors) {
                     // CORS retry doesn't apply to HLS — hls.js does its own segment fetching,
                     // and re-creating the video element would invalidate the active HLS handle.
                     playerState.clearError()
@@ -473,7 +484,10 @@ internal fun setupVideoElement(
                         } else {
                             "Failed to load because no supported source was found"
                         }
-                    if (playerState is DefaultVideoPlayerState) {
+                    if (playerState is DefaultVideoPlayerState && playerState.error == null) {
+                        // Don't clobber a more-specific error already set by upstream pipelines
+                        // (e.g. hls.js's `hlsError` callback fires before MSE detach causes the
+                        // <video> to dispatch its own generic error). First/most-specific wins.
                         playerState.setError(VideoPlayerError.SourceError(errorMsg))
                     }
                 }
@@ -562,8 +576,7 @@ internal fun VideoPlayerEffects(
     playerState: VideoPlayerState,
     videoElement: HTMLVideoElement?,
     scope: CoroutineScope,
-    useCors: Boolean,
-    onCorsRetryNeeded: () -> Unit,
+    corsMode: CorsMode,
     onLastPositionChange: (Double) -> Unit,
     onWasPlayingChange: (Boolean) -> Unit,
     lastPosition: Double,
@@ -625,20 +638,46 @@ internal fun VideoPlayerEffects(
             if (video != null && sourceUri.isNotEmpty()) {
                 playerState.clearError()
 
+                val options = playerState.options
                 val sourceIsHls = isHlsSource(sourceUri)
                 val nativeHls = video.supportsNativeHls()
 
-                // Safari renders a black frame (audio-only) when an HLS source is loaded into a
-                // <video crossorigin="anonymous"> whose segments don't return CORS headers. Unlike a
-                // CORS failure on a regular MP4, no `error` event fires — playback "succeeds" but the
-                // frame is hidden as tainted. Force the element to be recreated without crossOrigin
-                // and let the next effect run attach the source on the fresh element.
-                if (sourceIsHls && nativeHls && useCors) {
-                    onCorsRetryNeeded()
+                // Routing rule:
+                //  - No native HLS support (Chrome/Firefox/Edge/Android) → hls.js.
+                //  - Native HLS available (Safari/iOS) → native path. We DO NOT silently route
+                //    Widevine/PlayReady-only configs through hls.js on Safari: hls.js's MSE-EME
+                //    on Safari only resolves to FairPlay anyway, so we'd just be obscuring the
+                //    real problem. The DRM selector below will return null in that case and
+                //    surface a clear "no supported key system" error.
+                val needsHlsJs = sourceIsHls && !nativeHls
+
+                // Pick exactly one DRM config for the active route. Other entries in the list
+                // are ignored — they're for other browsers. This keeps hls.js from being
+                // configured with key systems it can never use, and prevents installing a
+                // FairPlay handler on a video element that never sees `webkitneedkey`.
+                val selectedDrm = selectDrmForRoute(options.drmSystems, nativeHlsRoute = !needsHlsJs)
+                println(selectedDrm) // Todo
+
+                // If the caller supplied DRM but nothing matched the route, fail fast with a
+                // descriptive message instead of silently attempting clear playback (which
+                // would surface a generic format error from the <video> element).
+                if (options.drmSystems.isNotEmpty() && selectedDrm == null) {
+                    val advertised = options.drmSystems.joinToString { it::class.simpleName ?: "?" }
+                    playerState.setError(
+                        VideoPlayerError.SourceError(
+                            "No DRM key system supported by this browser " +
+                                "(stream advertised: $advertised; " +
+                                "browser route: ${if (needsHlsJs) "hls.js (Widevine/PlayReady/ClearKey)" else "native (FairPlay)"})",
+                        ),
+                    )
                     return@DisposableEffect onDispose { cancelled = true }
                 }
 
-                val needsHlsJs = sourceIsHls && !nativeHls
+                // Narrow the options to a single-DRM list for the playback layer. Downstream
+                // code (toHlsJsConfig / installFairPlayKeySession) only ever needs to look at
+                // the chosen entry.
+                val routedOptions =
+                    options.copy(drmSystems = selectedDrm?.let { listOf(it) } ?: emptyList())
 
                 if (needsHlsJs) {
                     val attach: () -> Unit = attach@{
@@ -654,6 +693,7 @@ internal fun VideoPlayerEffects(
                             attachHlsJs(
                                 video = video,
                                 url = sourceUri,
+                                options = routedOptions,
                                 onManifestParsed = { /* element fires `loadedmetadata` separately */ },
                                 onFatalError = { type, details ->
                                     scope.launch {
@@ -690,8 +730,19 @@ internal fun VideoPlayerEffects(
                         }
                     }
                 } else {
-                    if (isHlsSource(sourceUri)) {
+                    if (sourceIsHls) {
                         playerState.metadata.mimeType = HLS_MIME_TYPE
+                    }
+                    // FairPlay (Safari) requires the EME key-session to be wired BEFORE the source
+                    // is set, otherwise the `webkitneedkey` event we listen for has nowhere to land.
+                    val fairPlayConfig = selectedDrm as? DrmConfig.FairPlay
+                    if (sourceIsHls && nativeHls && fairPlayConfig != null) {
+                        installFairPlayKeySession(
+                            video = video,
+                            config = fairPlayConfig,
+                            scope = scope,
+                            onError = { msg -> playerState.setError(VideoPlayerError.SourceError(msg)) },
+                        )
                     }
                     video.src = sourceUri
                     video.load()
@@ -715,8 +766,8 @@ internal fun VideoPlayerEffects(
 
     // Loop is handled manually via the "ended" event to support the onRestart callback
 
-    // Store state before video element recreation
-    LaunchedEffect(useCors) {
+    // Store state before video element recreation (cors-mode change re-keys the WebElementView)
+    LaunchedEffect(corsMode) {
         videoElement?.let {
             onLastPositionChange(it.currentTime)
             onWasPlayingChange(playerState.isPlaying)
@@ -724,7 +775,7 @@ internal fun VideoPlayerEffects(
     }
 
     // Restore state after video element recreation
-    LaunchedEffect(videoElement, useCors) {
+    LaunchedEffect(videoElement, corsMode) {
         videoElement?.let { video ->
             if (lastPosition > 0) {
                 video.safeSetCurrentTime(lastPosition)

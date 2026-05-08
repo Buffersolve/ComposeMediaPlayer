@@ -8,6 +8,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.viewinterop.WebElementView
+import io.github.kdroidfilter.composemediaplayer.jsinterop.resolveCorsMode
 import org.w3c.dom.HTMLVideoElement
 
 @Composable
@@ -20,20 +21,23 @@ actual fun VideoPlayerSurface(
     if (playerState.hasMedia) {
         var videoElement by remember { mutableStateOf<HTMLVideoElement?>(null) }
         var videoRatio by remember { mutableStateOf<Float?>(null) }
-        var useCors by remember { mutableStateOf(true) }
         val scope = rememberCoroutineScope()
 
-        // State for CORS mode changes
+        val sourceUri = (playerState as? DefaultVideoPlayerState)?.sourceUri ?: ""
+        val requestedCorsMode = (playerState as? DefaultVideoPlayerState)?.options?.corsMode ?: CorsMode.Auto
+        val resolvedCorsMode = resolveCorsMode(requestedCorsMode, sourceUri)
+        var overrideCorsMode by remember { mutableStateOf<CorsMode?>(null) }
+        LaunchedEffect(sourceUri) { overrideCorsMode = null }
+        val effectiveCorsMode = overrideCorsMode ?: resolvedCorsMode
+
         var lastPosition by remember { mutableStateOf(0.0) }
         var wasPlaying by remember { mutableStateOf(false) }
 
-        // Shared effects
         VideoPlayerEffects(
             playerState = playerState,
             videoElement = videoElement,
             scope = scope,
-            useCors = useCors,
-            onCorsRetryNeeded = { useCors = false },
+            corsMode = effectiveCorsMode,
             onLastPositionChange = { lastPosition = it },
             onWasPlayingChange = { wasPlaying = it },
             lastPosition = lastPosition,
@@ -45,7 +49,6 @@ actual fun VideoPlayerSurface(
             videoElement = videoElement,
         )
 
-        // Video content layout with WebElementView
         VideoContentLayout(
             playerState = playerState,
             modifier = modifier,
@@ -53,10 +56,10 @@ actual fun VideoPlayerSurface(
             contentScale = contentScale,
             overlay = overlay,
         ) {
-            key(useCors) {
+            key(effectiveCorsMode) {
                 WebElementView(
                     factory = {
-                        createVideoElement(useCors).apply {
+                        createVideoElement(effectiveCorsMode).apply {
                             setupMetadataListener(playerState) { ratio ->
                                 videoRatio = ratio
                             }
@@ -64,8 +67,9 @@ actual fun VideoPlayerSurface(
                                 video = this,
                                 playerState = playerState,
                                 scope = scope,
-                                useCors = useCors,
-                                onCorsError = { useCors = false },
+                                corsMode = effectiveCorsMode,
+                                requestedCorsMode = requestedCorsMode,
+                                onCorsError = { overrideCorsMode = CorsMode.None },
                             )
                         }
                     },

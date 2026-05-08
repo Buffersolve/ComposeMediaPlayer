@@ -1,5 +1,6 @@
 package io.github.kdroidfilter.composemediaplayer.jsinterop
 
+import io.github.kdroidfilter.composemediaplayer.MediaSourceOptions
 import org.w3c.dom.HTMLMediaElement
 
 /**
@@ -41,6 +42,10 @@ internal expect fun ensureHlsJsLoaded(onReady: (loaded: Boolean) -> Unit)
 /**
  * Instantiates a hls.js player, attaches it to [video], and starts loading [url].
  *
+ * @param options per-source [MediaSourceOptions]. The implementation forwards
+ *   `options.headers` to hls.js's `xhrSetup` and `options.drm` (Widevine, PlayReady, ClearKey)
+ *   to hls.js's `emeEnabled` + `drmSystems` config. FairPlay is NOT routed through hls.js —
+ *   it is handled by the native Safari path before the source attaches.
  * @param onManifestParsed fires once the manifest is parsed and playback is ready.
  * @param onFatalError fires for fatal hls.js errors with `(errorType, details)`.
  * @return a handle to call [HlsHandle.destroy] on, or `null` if hls.js is unavailable.
@@ -48,6 +53,7 @@ internal expect fun ensureHlsJsLoaded(onReady: (loaded: Boolean) -> Unit)
 internal expect fun attachHlsJs(
     video: HTMLMediaElement,
     url: String,
+    options: MediaSourceOptions,
     onManifestParsed: () -> Unit,
     onFatalError: (errorType: String, details: String) -> Unit,
 ): HlsHandle?

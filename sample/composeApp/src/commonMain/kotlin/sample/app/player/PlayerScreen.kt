@@ -59,7 +59,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.kdroidfilter.composemediaplayer.DrmConfig
 import io.github.kdroidfilter.composemediaplayer.InitialPlayerState
+import io.github.kdroidfilter.composemediaplayer.MediaSourceOptions
 import io.github.kdroidfilter.composemediaplayer.SubtitleTrack
 import io.github.kdroidfilter.composemediaplayer.VideoPlayerError
 import io.github.kdroidfilter.composemediaplayer.VideoPlayerState
@@ -87,7 +89,7 @@ fun PlayerScreen(modifier: Modifier = Modifier, playerState: VideoPlayerState = 
 
     val scope = rememberCoroutineScope()
 
-    var videoUrl by remember { mutableStateOf(SAMPLE_VIDEOS.first().second) }
+    var videoUrl by remember { mutableStateOf(SAMPLE_VIDEOS.first().url) }
     var initialPlayerState by remember { mutableStateOf(InitialPlayerState.PLAY) }
     val subtitleTracks = remember { mutableStateListOf<SubtitleTrack>() }
     var selectedSubtitleTrack by remember { mutableStateOf<SubtitleTrack?>(null) }
@@ -253,9 +255,13 @@ fun PlayerScreen(modifier: Modifier = Modifier, playerState: VideoPlayerState = 
                 pendingPickVideo = true
                 showSourceSheet = false
             },
-            onSelectPreset = { url ->
-                videoUrl = url
-                playerState.openUri(url, initialPlayerState)
+            onSelectPreset = { sample ->
+                videoUrl = sample.url
+                if (sample.options != null) {
+                    playerState.openUri(sample.url, sample.options, initialPlayerState)
+                } else {
+                    playerState.openUri(sample.url, initialPlayerState)
+                }
                 showSourceSheet = false
             },
             onDismiss = { showSourceSheet = false },
@@ -496,13 +502,72 @@ private fun FullscreenOverlay(playerState: VideoPlayerState) {
 
 // endregion
 
+/**
+ * One row in the sample preset list. [options] is non-null for sources that need extra
+ * configuration (CORS credentials, custom headers, DRM); the player calls
+ * [VideoPlayerState.openUri] with the options when set, and the no-options overload
+ * otherwise.
+ */
+internal data class SampleVideo(
+    val title: String,
+    val url: String,
+    val options: MediaSourceOptions? = null,
+)
+
+// Bitmovin's "Art of Motion" public DRM test stream. The HLS variant is encrypted with both
+// Widevine (Chrome / Firefox / Edge / Android) and PlayReady (Edge / Windows). We expose two
+// preset entries pointing at the same manifest with different license servers so users can
+// try whichever key system their browser supports.
+private const val BITMOVIN_DRM_HLS = "https://cdn.bitmovin.com/content/assets/art-of-motion_drm/m3u8s/11331.m3u8"
+
+// Axinom test-vector entitlement JWT. Used as the `X-AxDRM-Message` auth header on the license
+// request — Axinom's license server returns a Widevine license once it validates this token.
+// Public test token from https://media.axprod.net/TestVectors/.
+private const val AXINOM_DRM_TOKEN =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.ewogICJ2ZXJzaW9uIjogMSwKICAiY29tX2tleV9pZCI6ICI2OWU1NDA4OC1lOWUwLTQ1MzAtOGMxYS0xZWI2ZGNkMGQxNGUiLAogICJtZXNzYWdlIjogewogICAgInR5cGUiOiAiZW50aXRsZW1lbnRfbWVzc2FnZSIsCiAgICAidmVyc2lvbiI6IDIsCiAgICAibGljZW5zZSI6IHsKICAgICAgImFsbG93X3BlcnNpc3RlbmNlIjogdHJ1ZQogICAgfSwKICAgICJjb250ZW50X2tleXNfc291cmNlIjogewogICAgICAiaW5saW5lIjogWwogICAgICAgIHsKICAgICAgICAgICJpZCI6ICIzMDJmODBkZC00MTFlLTQ4ODYtYmNhNS1iYjFmODAxOGEwMjQiLAogICAgICAgICAgImVuY3J5cHRlZF9rZXkiOiAicm9LQWcwdDdKaTFpNDNmd3YremZ0UT09IiwKICAgICAgICAgICJ1c2FnZV9wb2xpY3kiOiAiUG9saWN5IEEiCiAgICAgICAgfQogICAgICBdCiAgICB9LAogICAgImNvbnRlbnRfa2V5X3VzYWdlX3BvbGljaWVzIjogWwogICAgICB7CiAgICAgICAgIm5hbWUiOiAiUG9saWN5IEEiLAogICAgICAgICJwbGF5cmVhZHkiOiB7CiAgICAgICAgICAibWluX2RldmljZV9zZWN1cml0eV9sZXZlbCI6IDE1MCwKICAgICAgICAgICJwbGF5X2VuYWJsZXJzIjogWwogICAgICAgICAgICAiNzg2NjI3RDgtQzJBNi00NEJFLThGODgtMDhBRTI1NUIwMUE3IgogICAgICAgICAgXQogICAgICAgIH0KICAgICAgfQogICAgXQogIH0KfQ._NfhLVY7S6k8TJDWPeMPhUawhympnrk6WAZHOVjER6M"
+
 internal val SAMPLE_VIDEOS = listOf(
-    "Big Buck Bunny" to "https://media.w3.org/2010/05/bunny/trailer.mp4",
-    "Sintel" to "https://media.w3.org/2010/05/sintel/trailer.mp4",
-    "W3C Test Video" to "https://media.w3.org/2010/05/video/movie_300.mp4",
-    "Big Buck Bunny (clip)" to "https://www.w3schools.com/html/mov_bbb.mp4",
-    "Sample Video" to "https://archive.org/download/big-bunny-sample-video/SampleVideo.mp4",
-    "Big Buck Bunny (full)" to "https://media.w3.org/2010/05/bunny/movie.mp4",
-    "HLS — Mux test (VOD)" to "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
-    "HLS — Apple bipbop (VOD)" to "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8",
+    SampleVideo("Big Buck Bunny", "https://media.w3.org/2010/05/bunny/trailer.mp4"),
+    SampleVideo("Sintel", "https://media.w3.org/2010/05/sintel/trailer.mp4"),
+    SampleVideo("W3C Test Video", "https://media.w3.org/2010/05/video/movie_300.mp4"),
+    SampleVideo("Big Buck Bunny (clip)", "https://www.w3schools.com/html/mov_bbb.mp4"),
+    SampleVideo("Sample Video", "https://archive.org/download/big-bunny-sample-video/SampleVideo.mp4"),
+    SampleVideo("Big Buck Bunny (full)", "https://media.w3.org/2010/05/bunny/movie.mp4"),
+    SampleVideo("HLS — Mux test (VOD)", "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"),
+    SampleVideo(
+        title = "HLS — Apple bipbop (VOD)",
+        url = "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8",
+    ),
+    // Single multi-DRM preset against the same Axinom CMAF/cbcs master. The runtime picks
+    // the matching key system per browser:
+    //   - Safari / iOS         → DrmConfig.FairPlay via the native EME path
+    //   - Chrome / Firefox     → DrmConfig.Widevine via hls.js + MSE-EME
+    //   - Edge / Win-Chromium  → DrmConfig.PlayReady via hls.js + MSE-EME
+    // hls.js probes the non-FairPlay entries with `requestMediaKeySystemAccess` and uses
+    // whichever the UA supports. License auth headers union-merge across the configured
+    // systems so the same `X-AxDRM-Message` reaches whichever license server is hit.
+    SampleVideo(
+        title = "HLS DRM — Axinom (multi)",
+        url = "https://media.axprod.net/TestVectors/Cmaf/protected_1080p_h264_cbcs/manifest.m3u8",
+        options = MediaSourceOptions(
+            drmSystems = listOf(
+                DrmConfig.Widevine(
+                    licenseServerUrl = "https://drm-widevine-licensing.axprod.net/AcquireLicense",
+                    headers = mapOf("X-AxDRM-Message" to AXINOM_DRM_TOKEN),
+                ),
+                DrmConfig.PlayReady(
+                    licenseServerUrl = "https://drm-playready-licensing.axprod.net/AcquireLicense",
+                    headers = mapOf("X-AxDRM-Message" to AXINOM_DRM_TOKEN),
+                ),
+                DrmConfig.FairPlay(
+                    licenseServerUrl = "https://drm-fairplay-licensing.axprod.net/AcquireLicense",
+                    certificateUrl = "https://tools.axinom.com/FPScert/fairplay.cer",
+                    headers = mapOf(
+                        "X-AxDRM-Message" to AXINOM_DRM_TOKEN,
+                        "Content-Type" to "application/octet-stream",
+                    ),
+                ),
+            ),
+        ),
+    ),
 )

@@ -5,6 +5,7 @@
 
 package io.github.kdroidfilter.composemediaplayer.jsinterop
 
+import io.github.kdroidfilter.composemediaplayer.MediaSourceOptions
 import kotlinx.browser.document
 import org.w3c.dom.HTMLMediaElement
 import org.w3c.dom.HTMLScriptElement
@@ -21,9 +22,19 @@ private fun globalHlsSupported(): Boolean =
 // Throws on any failure (hls.js missing, constructor failure, attach failure). The Kotlin caller
 // catches and translates to the public failure contract (returning null from attachHlsJs).
 // Kotlin/Wasm cannot represent a JS-null result in a non-null `JsAny`, so we MUST not return null.
+//
+// All structured data crosses the boundary as JSON-encoded strings because Kotlin/Wasm
+// cannot easily marshal `Map<String, String>` or arrays through the `js("...")` boundary;
+// the JS body parses them with `JSON.parse`. Empty string means "no entries".
+//
+// `keySystemsJson` shape: `{"<keySystem>": "<licenseUrl>", ...}` — installed verbatim into
+// hls.js's `drmSystems` config so it can probe each one with `requestMediaKeySystemAccess`.
 private fun installHlsNative(
     video: HTMLMediaElement,
     url: String,
+    headersJson: String,
+    keySystemsJson: String,
+    licenseHeadersJson: String,
     onManifestParsed: () -> Unit,
     onFatalError: (String, String) -> Unit,
 ): JsAny =
@@ -31,7 +42,45 @@ private fun installHlsNative(
         """(function(){
             var g = (typeof globalThis !== 'undefined' ? globalThis : window);
             if (!g.Hls) throw new Error('hls.js is not available on globalThis');
-            var hls = new g.Hls({ enableWorker: true });
+            var cfg = { enableWorker: true };
+            var headers = headersJson ? JSON.parse(headersJson) : {};
+            if (Object.keys(headers).length > 0) {
+                cfg.xhrSetup = function(xhr, _u){
+                    for (var k in headers) {
+                        if (Object.prototype.hasOwnProperty.call(headers, k)) {
+                            try { xhr.setRequestHeader(k, headers[k]); } catch (e) {}
+                        }
+                    }
+                };
+            }
+            var keySystems = keySystemsJson ? JSON.parse(keySystemsJson) : {};
+            if (Object.keys(keySystems).length > 0) {
+                cfg.emeEnabled = true;
+                var sys = {};
+                for (var ks in keySystems) {
+                    if (Object.prototype.hasOwnProperty.call(keySystems, ks)) {
+                        sys[ks] = { licenseUrl: keySystems[ks] };
+                    }
+                }
+                cfg.drmSystems = sys;
+                // hls.js's per-key-system schema has no header map. Use the top-level
+                // licenseXhrSetup hook, which fires for license requests only.
+                // hls.js calls licenseXhrSetup BEFORE xhr.open(), so we must open first
+                // — setRequestHeader before open throws InvalidStateError. hls.js's
+                // post-callback "if (!xhr.readyState) xhr.open(...)" skips when we already did.
+                var lh = licenseHeadersJson ? JSON.parse(licenseHeadersJson) : {};
+                if (Object.keys(lh).length > 0) {
+                    cfg.licenseXhrSetup = function(xhr, url, keysListItem, challenge) {
+                        xhr.open('POST', url, true);
+                        for (var k in lh) {
+                            if (Object.prototype.hasOwnProperty.call(lh, k)) {
+                                try { xhr.setRequestHeader(k, lh[k]); } catch (e) {}
+                            }
+                        }
+                    };
+                }
+            }
+            var hls = new g.Hls(cfg);
             try {
                 hls.on('hlsManifestParsed', function(){ onManifestParsed(); });
                 hls.on('hlsError', function(e, data){
@@ -43,12 +92,13 @@ private fun installHlsNative(
                 hls.attachMedia(video);
                 return hls;
             } catch (err) {
-                // Tear down the partially-initialized instance so workers/buffers don't leak.
                 try { hls.destroy(); } catch (_) {}
                 throw err;
             }
         })()""",
     )
+
+// JSON header encoding lives in FairPlayLoader.wasm.kt — same package, reused here.
 
 private fun destroyHlsNative(handle: JsAny) {
     js("try { if (handle && handle.destroy) handle.destroy(); } catch (e) {}")
@@ -103,12 +153,40 @@ internal actual fun ensureHlsJsLoaded(onReady: (loaded: Boolean) -> Unit) {
 internal actual fun attachHlsJs(
     video: HTMLMediaElement,
     url: String,
+    options: MediaSourceOptions,
     onManifestParsed: () -> Unit,
     onFatalError: (errorType: String, details: String) -> Unit,
-): HlsHandle? =
-    try {
-        HlsHandle(installHlsNative(video, url, onManifestParsed, onFatalError))
+): HlsHandle? {
+    val cfg = options.toHlsJsConfig()
+    val headersJson = mapFromParallelArrays(cfg.headerNames, cfg.headerValues).toJsonHeaders()
+    val keySystemsJson =
+        mapFromParallelArrays(cfg.keySystemNames, cfg.keySystemLicenseUrls).toJsonHeaders()
+    val licenseHeadersJson =
+        mapFromParallelArrays(cfg.licenseHeaderNames, cfg.licenseHeaderValues).toJsonHeaders()
+    return try {
+        HlsHandle(
+            installHlsNative(
+                video = video,
+                url = url,
+                headersJson = headersJson,
+                keySystemsJson = keySystemsJson,
+                licenseHeadersJson = licenseHeadersJson,
+                onManifestParsed = onManifestParsed,
+                onFatalError = onFatalError,
+            ),
+        )
     } catch (e: Throwable) {
         onFatalError("internal", e.message ?: "Failed to instantiate hls.js")
         null
     }
+}
+
+private fun mapFromParallelArrays(
+    keys: Array<String>,
+    values: Array<String>,
+): Map<String, String> {
+    if (keys.isEmpty()) return emptyMap()
+    val result = LinkedHashMap<String, String>(keys.size)
+    for (i in keys.indices) result[keys[i]] = values[i]
+    return result
+}

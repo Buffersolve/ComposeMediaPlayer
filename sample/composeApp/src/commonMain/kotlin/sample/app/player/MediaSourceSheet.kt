@@ -33,7 +33,7 @@ internal fun MediaSourceSheet(
     onUrlChange: (String) -> Unit,
     onLoadUrl: () -> Unit,
     onPickFile: () -> Unit,
-    onSelectPreset: (String) -> Unit,
+    onSelectPreset: (SampleVideo) -> Unit,
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -87,11 +87,11 @@ internal fun MediaSourceSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SAMPLE_VIDEOS.forEach { (name, url) ->
+                SAMPLE_VIDEOS.forEach { sample ->
                     FilterChip(
-                        selected = videoUrl == url,
-                        onClick = { onSelectPreset(url) },
-                        label = { Text(name) },
+                        selected = videoUrl == sample.url,
+                        onClick = { onSelectPreset(sample) },
+                        label = { Text(sample.title) },
                     )
                 }
             }
