@@ -656,7 +656,6 @@ internal fun VideoPlayerEffects(
                 // configured with key systems it can never use, and prevents installing a
                 // FairPlay handler on a video element that never sees `webkitneedkey`.
                 val selectedDrm = selectDrmForRoute(options.drmSystems, nativeHlsRoute = !needsHlsJs)
-                println(selectedDrm) // Todo
 
                 // If the caller supplied DRM but nothing matched the route, fail fast with a
                 // descriptive message instead of silently attempting clear playback (which

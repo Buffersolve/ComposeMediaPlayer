@@ -548,7 +548,7 @@ internal val SAMPLE_VIDEOS = listOf(
     // systems so the same `X-AxDRM-Message` reaches whichever license server is hit.
     SampleVideo(
         title = "HLS DRM — Axinom (multi)",
-        url = "https://media.axprod.net/TestVectors/Cmaf/protected_1080p_h264_cbcs/manifest.m3u8",
+        url = "https://media.axprod.net/TestVectors/Hls/protected_hls_1080p_h264_singlekey/manifest.m3u8",
         options = MediaSourceOptions(
             drmSystems = listOf(
                 DrmConfig.Widevine(
