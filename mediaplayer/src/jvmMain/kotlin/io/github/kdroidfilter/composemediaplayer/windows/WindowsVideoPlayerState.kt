@@ -59,6 +59,13 @@ internal val windowsLogger = TaggedLogger("WindowsVideoPlayerState")
  */
 class WindowsVideoPlayerState : VideoPlayerState {
     companion object {
+        /**
+         * How long [dispose] waits for an in-flight media operation to leave its critical section
+         * before tearing the native instance down anyway. Long enough for a network open to
+         * succeed or fail, short enough that a stalled one cannot hang a window close.
+         */
+        private const val MEDIA_OP_SETTLE_TIMEOUT_MS = 1_500L
+
         private val isMfBootstrapped = AtomicBoolean(false)
 
         /** Map to store volume settings for each player instance */
@@ -351,6 +358,23 @@ class WindowsVideoPlayerState : VideoPlayerState {
 
         releaseAllResources()
 
+        // Then wait for whatever is inside mediaOperationMutex to leave it.
+        //
+        // openUriInternal (and seekTo, play, pause, stop) capture the native handle in a local
+        // before their first suspension point, so zeroing videoPlayerInstance below does not stop
+        // them: an open that is mid-flight goes on to call OpenMedia(instance, ...) on a pointer
+        // this method has already handed to DestroyVideoPlayerInstance, which deletes it. On
+        // Windows that is an EXCEPTION_ACCESS_VIOLATION inside NativeVideoPlayer.dll and the whole
+        // JVM goes, with no Kotlin exception to catch:
+        //
+        //   C  [NativeVideoPlayer.dll+0x1bde]
+        //   j  ...WindowsNativeBridge.nOpenMedia(JLjava/lang/String;Z)I
+        //   j  ...WindowsVideoPlayerState$openUriInternal$1.invokeSuspend(...)
+        //
+        // isDisposing was set above and every entry point checks it before taking the lock, so no
+        // new operation can start; this only has to outlast the one already running.
+        awaitMediaOperationIdle()
+
         val instance = videoPlayerInstance
         videoPlayerInstance = 0L
         lastUri = null
@@ -404,6 +428,35 @@ class WindowsVideoPlayerState : VideoPlayerState {
         }
 
         scope.cancel()
+    }
+
+    /**
+     * Blocks until no media operation holds [mediaOperationMutex], or [MEDIA_OP_SETTLE_TIMEOUT_MS]
+     * passes.
+     *
+     * Same shape as the videoJob wait below, and for the same reason: runBlocking must not be used
+     * on the AWT Event Dispatch Thread, so there we sleep-poll instead. The cap keeps a stalled
+     * native open (a network URL that never resolves) from hanging a window close — a torn-down
+     * instance under a stalled operation is the situation we started from, but it is bounded now
+     * instead of routine.
+     */
+    private fun awaitMediaOperationIdle() {
+        if (!mediaOperationMutex.isLocked) return
+        if (java.awt.EventQueue.isDispatchThread()) {
+            val deadlineNs = System.nanoTime() + MEDIA_OP_SETTLE_TIMEOUT_MS * 1_000_000L
+            while (mediaOperationMutex.isLocked && System.nanoTime() < deadlineNs) {
+                try { Thread.sleep(10) } catch (_: InterruptedException) { break }
+            }
+        } else {
+            try {
+                kotlinx.coroutines.runBlocking {
+                    kotlinx.coroutines.withTimeoutOrNull(MEDIA_OP_SETTLE_TIMEOUT_MS) {
+                        // Taking and releasing the lock is the wait: whoever held it is done.
+                        mediaOperationMutex.withLock { }
+                    }
+                }
+            } catch (_: Exception) { /* ignore */ }
+        }
     }
 
     private fun releaseAllResources() {
@@ -515,6 +568,14 @@ class WindowsVideoPlayerState : VideoPlayerState {
 
                     videoJob?.cancelAndJoin()
                     releaseAllResources()
+
+                    // Everything above suspends, and dispose() can have run meanwhile — it does
+                    // not take this lock. `instance` is then a pointer that has been deleted, and
+                    // the native side only checks it against 0, so it would be dereferenced.
+                    if (isDisposing.get() || videoPlayerInstance != instance) {
+                        return@withLock
+                    }
+
                     player.CloseMedia(instance)
 
                     _currentTime = 0.0
